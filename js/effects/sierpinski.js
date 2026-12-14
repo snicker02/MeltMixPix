@@ -1,59 +1,36 @@
-// js/effects/sierpinski.js
+// js/effects/sierpinski.js — Sierpinski carpet: the centre ninth of each cell is cut out, recursively.
 
 /**
- * Creates a Sierpinski carpet pattern by clearing center squares recursively.
- * @param {ImageData} imageData - The ImageData object to modify.
- * @param {object} params - Effect parameters.
- * @param {number} [params.intensity=30] - Controls recursion depth (1-100 -> maps to depth 1-6).
+ * @param {{data:Uint8ClampedArray,width:number,height:number}} img  modified in place
+ * @param {{depth:number, fill:'clear'|'black'|'white'|'invert'}} p  depth 1–6
  */
-export function applySierpinski(imageData, params) {
-    const { intensity = 30 } = params || {};
-    const data = imageData.data;
-    const width = imageData.width;
-    const height = imageData.height;
+export function applySierpinski(img, p) {
+    const { data, width: w, height: h } = img;
+    const fill = p.fill || 'clear';
 
-    // Map intensity to recursion depth (e.g., 1-6)
-    const maxDepth = Math.max(1, Math.min(6, Math.round(intensity / 16)));
-
-    function clearCenter(x, y, w, h) {
-        // Ensure dimensions are integers and positive
-        const startX = Math.floor(x);
-        const startY = Math.floor(y);
-        const endX = Math.min(width, Math.floor(x + w));
-        const endY = Math.min(height, Math.floor(y + h));
-
-        if (startX >= endX || startY >= endY) return; // Skip if dimensions are invalid
-
-        for (let py = startY; py < endY; py++) {
-            for (let px = startX; px < endX; px++) {
-                const index = (py * width + px) * 4;
-                // Make center transparent (or set to a specific color like white/black)
-                data[index + 3] = 0; // Set alpha to 0 (transparent)
-                // Or set to white:
-                // data[index] = 255; data[index + 1] = 255; data[index + 2] = 255; data[index + 3] = 255;
+    function hole(x, y, cw, ch) {
+        const x0 = Math.floor(x), y0 = Math.floor(y);
+        const x1 = Math.min(w, Math.floor(x + cw)), y1 = Math.min(h, Math.floor(y + ch));
+        for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+                const i = (py * w + px) * 4;
+                if (fill === 'clear') data[i + 3] = 0;
+                else if (fill === 'black') { data[i] = data[i + 1] = data[i + 2] = 0; data[i + 3] = 255; }
+                else if (fill === 'white') { data[i] = data[i + 1] = data[i + 2] = 255; data[i + 3] = 255; }
+                else { data[i] = 255 - data[i]; data[i + 1] = 255 - data[i + 1]; data[i + 2] = 255 - data[i + 2]; }
             }
         }
     }
-
-    function drawCarpet(level, x, y, w, h) {
-        if (level <= 0 || w < 1 || h < 1) return;
-
-        const subW = w / 3;
-        const subH = h / 3;
-        const centerX = x + subW;
-        const centerY = y + subH;
-
-        // Clear the center square
-        clearCenter(centerX, centerY, subW, subH);
-
-        // Recurse for the 8 surrounding rectangles
-        for (let row = 0; row < 3; row++) {
-            for (let col = 0; col < 3; col++) {
-                if (row === 1 && col === 1) continue; // Skip center
-                drawCarpet(level - 1, x + col * subW, y + row * subH, subW, subH);
+    function carpet(level, x, y, cw, ch) {
+        if (level <= 0 || cw < 1 || ch < 1) return;
+        const sw = cw / 3, sh = ch / 3;
+        hole(x + sw, y + sh, sw, sh);
+        for (let r = 0; r < 3; r++) {
+            for (let c = 0; c < 3; c++) {
+                if (r === 1 && c === 1) continue;
+                carpet(level - 1, x + c * sw, y + r * sh, sw, sh);
             }
         }
     }
-
-    drawCarpet(maxDepth, 0, 0, width, height);
+    carpet(Math.max(1, Math.min(6, Math.round(p.depth))), 0, 0, w, h);
 }

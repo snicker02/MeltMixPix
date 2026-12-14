@@ -1,32 +1,37 @@
+// js/effects/scanLines.js — darkened lines, horizontal or vertical.
+
 /**
- * Applies horizontal or vertical scan lines to the image data.
- * @param {ImageData} imageData - The ImageData object to modify.
- * @param {object} params - Object containing effect parameters.
- * @param {number} params.intensity - The darkness factor (0-100). Higher means darker lines.
- * @param {string} [params.direction='horizontal'] - 'horizontal' or 'vertical'. (Currently only uses intensity).
- * @param {number} [params.thickness=2] - Thickness of the darkened line. (Currently uses fixed thickness logic).
+ * Line width is a fraction of the image (not a pixel count), so the live preview and the full-size
+ * render show the same number of lines.
+ * @param {{data:Uint8ClampedArray,width:number,height:number}} img  modified in place
+ * @param {{darkness:number, thickness:number, direction:'horizontal'|'vertical'}} p
+ *   darkness 1–100; thickness 1–20, in 1/600ths of the image's smaller side (2 ≈ 2 px on a 600 px image)
  */
-export function applyScanLines(imageData, params) {
-    const data = imageData.data;
-    const width = imageData.width;
-    const height = imageData.height;
-    const intensity = params.intensity || 50; // Default intensity
-    const darknessFactor = intensity / 100; // Convert 0-100 intensity to 0-1 factor
-    const lineThickness = 2; // Fixed thickness logic from original code
-
-    // Currently only horizontal scanlines implemented based on original code structure
-    // Modify here to add vertical/direction logic if needed, using params.direction
-
-    for (let y = 0; y < height; y += (lineThickness * 2)) { // Process every other set of lines
-        // Darken the lines within the current thickness band
-        for (let lineY = y; lineY < Math.min(y + lineThickness, height); lineY++) {
-            for (let x = 0; x < width; x++) {
-                const index = (lineY * width + x) * 4;
-                // Reduce brightness based on darknessFactor
-                data[index] = Math.max(0, data[index] * (1 - darknessFactor));       // Red
-                data[index + 1] = Math.max(0, data[index + 1] * (1 - darknessFactor)); // Green
-                data[index + 2] = Math.max(0, data[index + 2] * (1 - darknessFactor)); // Blue
-                // Alpha remains unchanged
+export function applyScanLines(img, p) {
+    const { data, width: w, height: h } = img;
+    const k = 1 - p.darkness / 100;
+    const t = Math.max(1, p.thickness * Math.min(w, h) / 600);   // line width in pixels, may be fractional
+    const vertical = p.direction === 'vertical';
+    const len = vertical ? w : h;
+    for (let line = 0; line < len; line++) {
+        // how much of this pixel row/column falls inside a dark band (bands start at 0, 2t, 4t, …)
+        const a = line, b = line + 1;
+        let cover = 0;
+        for (let band = Math.floor(a / (2 * t)) * 2 * t; band < b; band += 2 * t) {
+            cover += Math.max(0, Math.min(b, band + t) - Math.max(a, band));
+        }
+        if (cover <= 0) continue;
+        const f = 1 - cover * (1 - k);
+        if (vertical) {
+            for (let y = 0; y < h; y++) {
+                const i = (y * w + line) * 4;
+                data[i] *= f; data[i + 1] *= f; data[i + 2] *= f;
+            }
+        } else {
+            const row = line * w * 4;
+            for (let x = 0; x < w; x++) {
+                const i = row + x * 4;
+                data[i] *= f; data[i + 1] *= f; data[i + 2] *= f;
             }
         }
     }

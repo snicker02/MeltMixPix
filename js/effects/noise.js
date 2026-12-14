@@ -1,23 +1,24 @@
+// js/effects/noise.js — random brightness noise (grey, or a separate value per channel).
+import { makeRng } from './util.js';
+
 /**
- * Applies random noise to the image data.
- * @param {ImageData} imageData - The ImageData object to modify.
- * @param {object} params - Object containing effect parameters.
- * @param {number} params.intensity - The intensity of the noise (1-100).
+ * @param {{data:Uint8ClampedArray,width:number,height:number}} img  modified in place
+ * @param {{amount:number, color:boolean, seed:number}} p  amount 1–100
  */
-export function applyNoise(imageData, params) {
-    const data = imageData.data;
-    const intensity = params.intensity || 50; // Default intensity if not provided
-    // Scale intensity: 0 intensity = 0 noise, 100 intensity = +/- 127 noise range
-    const noiseAmount = Math.round(127 * (intensity / 100));
-
-    for (let i = 0; i < data.length; i += 4) {
-        // Generate noise between -noiseAmount and +noiseAmount
-        const noise = Math.round((Math.random() - 0.5) * 2 * noiseAmount);
-
-        // Apply noise to R, G, B channels and clamp between 0 and 255
-        data[i] = Math.max(0, Math.min(255, data[i] + noise));     // Red
-        data[i + 1] = Math.max(0, Math.min(255, data[i + 1] + noise)); // Green
-        data[i + 2] = Math.max(0, Math.min(255, data[i + 2] + noise)); // Blue
-        // Alpha channel (data[i + 3]) is usually left unchanged
+export function applyNoise(img, p) {
+    const data = img.data;
+    const rng = makeRng(p.seed);
+    const amt = 127 * (p.amount / 100);
+    if (p.color) {
+        for (let i = 0; i < data.length; i += 4) {
+            data[i]     += (rng() - 0.5) * 2 * amt;
+            data[i + 1] += (rng() - 0.5) * 2 * amt;
+            data[i + 2] += (rng() - 0.5) * 2 * amt;
+        }
+    } else {
+        for (let i = 0; i < data.length; i += 4) {
+            const n = (rng() - 0.5) * 2 * amt;
+            data[i] += n; data[i + 1] += n; data[i + 2] += n;
+        }
     }
 }
