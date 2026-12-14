@@ -1,903 +1,549 @@
-// js/main.js (Refactored to use stateManager.js - Corrected uiUtils import)
+// js/main.js — MeltMixPix 2.0: UI, live preview, apply / undo, export.
+//
+// Pipeline (every frame of the live view, and again at full size for Apply / Save / Shelf):
+//   source (current history step) → pan & zoom crop → selected effect (live) → mirror → pre-tile → tiles
+// The live view runs the effect on a small copy of the crop; Apply and Save run it at full size.
+// Effects are seeded and sized from the image itself, so both look the same.
 
-// --- Utility Imports ---
-import {
-    showMessage, updateTilingControlsVisibility, updatePreEffectControlsVisibility,
-    updateSourcePreviewTransform, handleDimensionChange, resetUIState, // <<< CORRECTED IMPORT NAME
-    startPan, panMove, endPan, handleSourceZoom, setupSliderListener, updateUndoRedoButtons
- } from './utils/uiUtils.js';
-import { processAndPreviewImage } from './tiling/core.js';
-// historyUtils import removed
+import { EFFECTS, defaultParams, runEffect } from './effects/index.js';
+import { SHAPES, shapeLabels, defaultScale, renderTiling } from './tiling.js';
 
-// <<< ADD stateManager import >>>
-import * as stateManager from './stateManager.js';
+const VERSION = '2.0.0';
+const MAX_WORK = 2400;     // longest side kept for the source (bigger photos are scaled down on load)
+const MAX_OUT = 8192;      // longest side of the saved image
+const MAX_HISTORY = 30;
 
-// --- Effect Imports --- (Keep these)
-import { applyNoise } from './effects/noise.js';
-import { applyScanLines } from './effects/scanLines.js';
-import { applyWaveDistortion } from './effects/waveDistortion.js';
-import { applyFractalZoom } from './effects/fractalZoom.js';
-import { applySliceShift } from './effects/sliceShift.js';
-import { applyPixelSort } from './effects/pixelSort.js';
-import { applyChannelShift } from './effects/channelShift.js';
-import { applyBlockDisplace } from './effects/blockDisplace.js';
-import { applyInvertBlocks } from './effects/invertBlocks.js';
-import { applySierpinski } from './effects/sierpinski.js';
+const $ = (id) => document.getElementById(id);
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } };
 
-
-// --- Global Scope ---
-let elements = {}; // Holds references to DOM elements
-// state object removed
-
-// Keep references to contexts needed by functions in this file
-let sourceEffectCtx = null;
-
-
- // --- Effect Function Map --- (Keep this)
- const effectFunctions = {
-    'noise': applyNoise,
-    'scanLines': applyScanLines,
-    'waveDistortion': applyWaveDistortion,
-    'fractalZoom': applyFractalZoom,
-    'sliceShift': applySliceShift,
-    'pixelSort': applyPixelSort,
-    'channelShift': applyChannelShift,
-    'blockDisplace': applyBlockDisplace,
-    'invertBlocks': applyInvertBlocks,
-    'sierpinski': applySierpinski,
-    'none': null
+// ---------------------------------------------------------------- state
+const S = {
+    history: [],            // [{ img: canvas, view: {z, cx, cy} }]
+    index: -1,
+    view: { z: 1, cx: 0.5, cy: 0.5 },   // zoom, crop centre as a fraction of the source
+    name: 'image',
+    effect: 'none',
+    params: {},             // per effect id: its last-used values
+    seed: 1,
+    tile: { shape: 'grid', tilesX: 1, tilesY: 1, scale: 1, skew: 0.5, stagger: 0.5, mirror: 'none', preX: 1, preY: 1 },
+    out: { w: 0, h: 0, keep: true },
 };
+const base = () => S.history[S.index]?.img || null;
 
-// --- Core Processing Functions ---
+// ---------------------------------------------------------------- toast / busy
+let toastTimer = 0;
+function toast(msg, err) {
+    const t = $('toast');
+    t.textContent = msg; t.className = err ? 'err' : ''; t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, err ? 5000 : 2600);
+}
+function busy(on) { $('busy').hidden = !on; }
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
-/**
- * Redraws the sourceEffectCanvas for applying/previewing effects. (STACKING Version)
- * Needs access to state via stateManager and the sourceEffectCtx.
- * @returns {boolean} True if successful, false otherwise.
- */
-function redrawSourceCanvasWithEffect() {
-    // console.log('[MainApp] redrawSourceCanvasWithEffect (STACKING) - START');
-    // Use state manager for checks
-    const { width: originalWidth, height: originalHeight } = stateManager.getOriginalDimensions();
-    const currentHistoryStateForDimensions = stateManager.getCurrentHistoryState(); // Check current state
-    const currentWidth = originalWidth || currentHistoryStateForDimensions?.width;
-    const currentHeight = originalHeight || currentHistoryStateForDimensions?.height;
-    const currentImage = stateManager.getCurrentImage();
-    const historyInfo = stateManager.getHistoryInfo();
+// ---------------------------------------------------------------- render stages
+function newCanvas(w = 1, h = 1) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
 
-
-    if (!elements.sourceEffectCanvas || !sourceEffectCtx) {
-         console.error(" redrawSourceCanvasWithEffect: Missing prerequisites (canvas or context).");
-         return false;
-    }
-    if (!currentWidth || !currentHeight) {
-        console.error(` redrawSourceCanvasWithEffect: Cannot determine valid dimensions (Width: ${currentWidth}, Height: ${currentHeight}).`);
-        if (!currentImage && historyInfo.length === 0) {
-            console.error("  -> No current image loaded and history is empty.");
-        }
-        return false;
-    }
-
-    const canvas = elements.sourceEffectCanvas;
-    const ctx = sourceEffectCtx; // Use local variable
-    const previousState = stateManager.getCurrentHistoryState(); // Get current state before applying new effect
-
-    if (!previousState && !currentImage) {
-         console.error(" redrawSourceCanvasWithEffect: Cannot proceed - no previous history state and no base image.");
-         showMessage("Error: Cannot determine base image state.", true, elements.messageBox);
-         return false;
-    }
-
-    let baseImageData; // Holds data before the *selected* effect is applied
-
-    if (previousState) {
-        // console.log(` redrawSourceCanvasWithEffect: Starting redraw from history index: ${historyInfo.index}`);
-        if (canvas.width !== previousState.width || canvas.height !== previousState.height) {
-            canvas.width = previousState.width;
-            canvas.height = previousState.height;
-        }
-         try {
-            ctx.putImageData(previousState, 0, 0);
-            baseImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        } catch (e) { console.error(" redrawSourceCanvasWithEffect: Error putting previous history state onto canvas:", e); return false; }
-    } else {
-        // console.log(" redrawSourceCanvasWithEffect: No previous history state found, starting from original panned/zoomed image.");
-         if (!currentImage || !originalWidth || !originalHeight) {
-              console.error(" redrawSourceCanvasWithEffect: Missing currentImage or original dimensions for initial draw.");
-              return false;
-         }
-         if (canvas.width !== originalWidth || canvas.height !== originalHeight) {
-            canvas.width = originalWidth;
-            canvas.height = originalHeight;
-         }
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        // Use state manager for pan/zoom values
-        const zoomLevel = stateManager.getZoomLevel();
-        const { currentOffsetX, currentOffsetY } = stateManager.getPanState();
-        const sourceRectWidth = originalWidth / zoomLevel;
-        const sourceRectHeight = originalHeight / zoomLevel;
-        const sourceRectX = -currentOffsetX / zoomLevel;
-        const sourceRectY = -currentOffsetY / zoomLevel;
-        try {
-            if (!currentImage || sourceRectWidth <= 0 || sourceRectHeight <= 0 /*... more checks ...*/) {
-                throw new Error(`Invalid source image or rectangle dimensions for drawing.`);
-            }
-            ctx.drawImage( currentImage, sourceRectX, sourceRectY, sourceRectWidth, sourceRectHeight, 0, 0, canvas.width, canvas.height );
-            baseImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        } catch (e) { console.error(" redrawSourceCanvasWithEffect: Error drawing initial source image:", e); return false; }
-    }
-
-    // Apply the *currently selected* effect
-    const { effect, params } = getCurrentEffectAndParams(); // This function now only reads UI elements
-    const effectFunction = effectFunctions[effect];
-
-    if (effectFunction) {
-        // console.log(` redrawSourceCanvasWithEffect: Applying effect: ${effect} on top of current canvas state.`);
-        try {
-             const currentImageDataOnCanvas = ctx.getImageData(0, 0, canvas.width, canvas.height);
-             // Pass baseImageData (state *before* this effect) as context if needed by the effect
-             const effectContext = { sourceImageData: baseImageData };
-             effectFunction(currentImageDataOnCanvas, params, effectContext); // Apply effect
-             ctx.putImageData(currentImageDataOnCanvas, 0, 0); // Put result back
-        } catch (e) { console.error(` redrawSourceCanvasWithEffect: Error applying effect '${effect}':`, e); return false; }
-    } else {
-        // console.log(" redrawSourceCanvasWithEffect: No effect selected ('none'). Canvas shows previous state.");
-    }
-    // console.log('[MainApp] redrawSourceCanvasWithEffect (STACKING) - END - Success');
-    return true;
+/** Pan/zoom crop of the current source, drawn into a w × h canvas. */
+function cropTo(w, h) {
+    const img = base(), c = newCanvas(w, h), g = c.getContext('2d', { willReadFrequently: true });
+    const { z, cx, cy } = S.view, W = img.width, H = img.height;
+    const sw = W / z, sh = H / z;
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+    // draw the whole source placed so that the crop rect maps onto the canvas (handles zoom < 1 too)
+    const k = w / sw;
+    g.drawImage(img, (0 - (cx * W - sw / 2)) * k, (0 - (cy * H - sh / 2)) * (h / sh), W * k, H * (h / sh));
+    return c;
 }
 
-
-/**
- * Requests a full update of the final preview canvas. (Includes Pan/Zoom Fix)
- * Uses stateManager for checks and data retrieval. Adds canvas logging.
- */
-function requestFullUpdate() {
-    // console.log('[MainApp] requestFullUpdate called.'); // LOG POINT 1
-
-    // Use state manager for checks
-    const historyInfo = stateManager.getHistoryInfo();
-    const check1 = !stateManager.getCurrentImage() && historyInfo.length === 0;
-    const check2 = !elements.sourceEffectCanvas;
-    const check3 = !sourceEffectCtx; // Use local context variable
-    const isProcessing = stateManager.isProcessing();
-    // console.log(` requestFullUpdate PRE-CHECKS: NoImage&History=${check1}, NoCanvas=${check2}, NoCtx=${check3}, IsProcessing=${isProcessing}`);
-
-
-    if (check1 || check2 || check3) {
-        // console.warn(" requestFullUpdate skipped (OUTSIDE setTimeout): Prerequisites failed.");
-        return; // Exit if basic elements/state aren't ready
+/** Crop + selected effect at w × h. */
+function effected(w, h) {
+    const c = cropTo(w, h);
+    if (S.effect !== 'none') {
+        const g = c.getContext('2d', { willReadFrequently: true });
+        const id = g.getImageData(0, 0, w, h);
+        runEffect(S.effect, id, { ...S.params[S.effect], seed: S.seed });
+        g.putImageData(id, 0, 0);
     }
-    if (isProcessing) {
-        // console.warn(" requestFullUpdate skipped (OUTSIDE setTimeout): Already processing.");
-        return;
-    }
-
-    // Use a property on the stateManager? Or keep timer local to main.js? Local is fine.
-    let debounceTimer = stateManager.getState().debounceTimer; // Get timer state if stored in stateManager
-    if (!debounceTimer) debounceTimer = null; // Ensure it's null if undefined
-
-    if (debounceTimer) {
-        clearTimeout(debounceTimer);
-    }
-
-    debounceTimer = setTimeout(async () => {
-        // console.log('[MainApp] Debounce timer finished. Initiating full update.'); // LOG POINT 2
-
-        // Re-check prerequisites using state manager inside timeout
-        const inHistoryInfo = stateManager.getHistoryInfo();
-        const inCheck1 = !stateManager.getCurrentImage() && inHistoryInfo.length === 0;
-        const inCheck2 = !elements.sourceEffectCanvas;
-        const inCheck3 = !sourceEffectCtx;
-        const inIsProcessing = stateManager.isProcessing(); // Re-check processing status
-        // console.log(` requestFullUpdate INSIDE TIMEOUT PRE-CHECKS: NoImage&History=${inCheck1}, NoCanvas=${inCheck2}, NoCtx=${inCheck3}, IsProcessing=${inIsProcessing}`);
-
-
-        if (inCheck1 || inIsProcessing || inCheck2 || inCheck3) {
-            // console.warn(" requestFullUpdate: Full update skipped inside timeout: Prerequisites failed or already processing.");
-            /* ... logging reasons ... */
-            return; // Exit if prerequisites fail *inside* the timeout
-        }
-
-        // console.log(' requestFullUpdate: Prerequisites met for full update processing.');
-        stateManager.setProcessing(true); // Set processing flag via manager
-        // console.log(' requestFullUpdate: Set isProcessing = true');
-
-
-        const canvas = elements.sourceEffectCanvas;
-        const ctx = sourceEffectCtx; // Use local context
-        const { width: targetWidth, height: targetHeight } = stateManager.getOriginalDimensions(); // Get dimensions
-
-
-        if (!targetWidth || !targetHeight) {
-             console.error(" requestFullUpdate: Invalid target dimensions (originalWidth/Height not set).");
-             stateManager.setProcessing(false); // Reset flag via manager
-             // console.log(' requestFullUpdate: Reset isProcessing = false due to invalid dimensions.');
-             return;
-        }
-
-        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-           canvas.width = targetWidth;
-           canvas.height = targetHeight;
-        //    console.log(` requestFullUpdate: Set sourceEffectCanvas size to ${canvas.width}x${canvas.height}`);
-        }
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-
-        const currentStateFromHistory = stateManager.getCurrentHistoryState(); // Get state via manager
-        const currentImage = stateManager.getCurrentImage(); // Get base image via manager
-
-        try {
-            let sourceBitmap;
-            let sourceDataWidth;
-            let sourceDataHeight;
-
-            if (currentStateFromHistory) {
-                sourceDataWidth = currentStateFromHistory.width;
-                sourceDataHeight = currentStateFromHistory.height;
-                sourceBitmap = await createImageBitmap(currentStateFromHistory);
-            } else if (currentImage) {
-                const { width, height } = stateManager.getOriginalDimensions(); // Use manager
-                sourceDataWidth = width;
-                sourceDataHeight = height;
-                sourceBitmap = await createImageBitmap(currentImage);
-            } else {
-                throw new Error("No source data available (no history or currentImage).");
-            }
-
-             if (!sourceBitmap) {
-                throw new Error("Failed to create ImageBitmap from source data.");
-            }
-
-            // Use state manager for pan/zoom values
-            const zoomLevel = stateManager.getZoomLevel();
-            const { currentOffsetX, currentOffsetY } = stateManager.getPanState();
-            const sourceRectWidth = sourceDataWidth / zoomLevel;
-            const sourceRectHeight = sourceDataHeight / zoomLevel;
-            const sourceRectX = -currentOffsetX / zoomLevel;
-            const sourceRectY = -currentOffsetY / zoomLevel;
-
-            if (sourceRectWidth > 0 && sourceRectHeight > 0) {
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = 'medium';
-                ctx.drawImage(
-                    sourceBitmap,
-                    sourceRectX, sourceRectY, sourceRectWidth, sourceRectHeight,
-                    0, 0, canvas.width, canvas.height
-                );
-                 // Log canvas content BEFORE tiling (optional)
-                // try { console.log(' requestFullUpdate: sourceEffectCanvas content BEFORE tiling:', canvas.toDataURL().substring(0, 100) + '...'); } catch (e) {}
-
-            } else {
-                 console.warn(' requestFullUpdate: Skipping drawImage - calculated source dimensions are invalid (<= 0).');
-                 showMessage("Error: Invalid zoom or source dimensions.", true, elements.messageBox);
-            }
-
-            // console.log(' requestFullUpdate: >>> Preparing to call processAndPreviewImage <<<');
-            // Pass necessary state info to processAndPreviewImage if it needs it
-            processAndPreviewImage(
-                canvas,     // The prepared canvas (panned/zoomed subsection with effects)
-                elements,
-                stateManager.getState(), // Pass snapshot of current state if needed by tiling logic
-                (msg, isErr) => showMessage(msg, isErr, elements.messageBox)
-            );
-            // console.log(' requestFullUpdate: <<< processAndPreviewImage call finished >>>');
-
-        } catch (err) {
-             console.error(" requestFullUpdate: Error during image processing:", err);
-             showMessage(`Error updating preview: ${err.message}`, true, elements.messageBox);
-        } finally {
-            stateManager.setProcessing(false); // Reset processing flag via manager
-            // console.log(' requestFullUpdate: Reset isProcessing = false in finally block.');
-            // console.log('[MainApp] Finished full update processing.');
-        }
-
-    }, 150); // Debounce time
-     // Store timer ID if needed (e.g., stateManager.setDebounceTimer(debounceTimer))
+    return c;
 }
 
+const scratch = { mirror: newCanvas(), pre: newCanvas(), out: newCanvas() };
 
-// --- Event Handlers ---
+/** Size of the source as stored. */
+function workSize() { const b = base(); return { w: b.width, h: b.height }; }
 
-/**
- * Updates undo/redo button states based on history info from stateManager.
- */
-function updateHistoryButtonsUI() {
-    const historyInfo = stateManager.getHistoryInfo();
-    // Use the imported utility function
-    updateUndoRedoButtons(elements, historyInfo); // Pass elements and historyInfo
+// ---------------------------------------------------------------- live preview
+let dirtyFx = true, dirtyTile = true, rafId = 0, fxCache = null;
+function schedule(fx) {
+    if (fx) dirtyFx = true;
+    dirtyTile = true;
+    if (!rafId) rafId = requestAnimationFrame(drawPreview);
 }
 
+function previewSizes() {
+    const wrap = $('viewWrap').getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const maxW = Math.max(64, wrap.width * dpr), maxH = Math.max(64, wrap.height * dpr);
+    const k = Math.min(1, maxW / S.out.w, maxH / S.out.h, 1400 / Math.max(S.out.w, S.out.h));
+    const ow = Math.max(1, Math.round(S.out.w * k)), oh = Math.max(1, Math.round(S.out.h * k));
+    // source crop for the preview: enough pixels for the preview, never more than the stored source
+    const { w: W, h: H } = workSize();
+    const ks = Math.min(1, Math.max(ow, oh) * 1.1 / Math.max(W, H), 1000 / Math.max(W, H));
+    return { ow, oh, sw: Math.max(1, Math.round(W * ks)), sh: Math.max(1, Math.round(H * ks)) };
+}
 
-/**
- * Handles the click event for the "Apply Pre-Effect" button. (STACKING Version)
- * Uses stateManager for history operations.
- */
-function handleApplyEffectClick() {
-    // console.log('[MainApp] handleApplyEffectClick - START');
-    const historyInfo = stateManager.getHistoryInfo();
-    if (!stateManager.getCurrentImage() && historyInfo.length === 0) {
-        showMessage("Load an image first.", true, elements.messageBox); return;
-    }
-     if (!elements.sourceEffectCanvas || !sourceEffectCtx) { return; }
-    if (stateManager.isProcessing()) { return; }
+function drawPreview() {
+    rafId = 0;
+    if (!base()) return;
+    const t0 = performance.now();
+    const z = previewSizes();
+    if (dirtyFx || !fxCache || fxCache.width !== z.sw || fxCache.height !== z.sh) fxCache = effected(z.sw, z.sh);
+    const out = renderTiling(fxCache, z.ow, z.oh, S.tile, scratch);
+    const v = $('view');
+    if (v.width !== z.ow) v.width = z.ow;
+    if (v.height !== z.oh) v.height = z.oh;
+    const g = v.getContext('2d');
+    g.clearRect(0, 0, z.ow, z.oh);
+    g.drawImage(out, 0, 0);
+    dirtyFx = dirtyTile = false;
+    const ms = Math.round(performance.now() - t0);
+    $('viewInfo').textContent = `Output ${S.out.w} × ${S.out.h}  ·  preview ${z.ow} × ${z.oh}  ·  ${ms} ms`;
+    v.dataset.ms = ms;
+    drawSource();
+}
 
-    const { effect, params } = getCurrentEffectAndParams();
-    // console.log(` handleApplyEffectClick: Effect to apply: '${effect}'`);
-
-    // console.log(` handleApplyEffectClick: Calling redrawSourceCanvasWithEffect to apply '${effect}' (stacking)...`);
-    if (!redrawSourceCanvasWithEffect()) {
-         showMessage("Could not apply effect due to processing error.", true, elements.messageBox); return;
-    }
-
+/** Full-size render for Save / Shelf. */
+async function renderFull() {
+    busy(true); await nextFrame();
     try {
-        const imageDataToSave = sourceEffectCtx.getImageData(0, 0, elements.sourceEffectCanvas.width, elements.sourceEffectCanvas.height);
-        stateManager.pushHistoryState(imageDataToSave);
-        updateHistoryButtonsUI();
-        showMessage(`Effect "${effect || 'None'}" applied (stacked) and saved to history.`, false, elements.messageBox);
-        requestFullUpdate();
-    } catch (e) { console.error(" handleApplyEffectClick: Error getting ImageData after applying effect or pushing history:", e); }
-    // console.log('[MainApp] handleApplyEffectClick - END');
+        const { w, h } = workSize();
+        const fx = effected(w, h);
+        const cv = { mirror: newCanvas(), pre: newCanvas(), out: newCanvas() };
+        return renderTiling(fx, S.out.w, S.out.h, S.tile, cv);
+    } finally { busy(false); }
 }
 
-/**
- * Handles the Undo button click. Uses stateManager.
- */
-function handleUndoClick() {
-    // console.log('[MainApp] handleUndoClick - START');
-    if (!sourceEffectCtx) { return; }
-    const historyInfo = stateManager.getHistoryInfo();
-    if (historyInfo.index <= 0) { return; }
-
-    const previousImageData = stateManager.undoState();
-
-    if (previousImageData) {
-         try {
-             if (elements.sourceEffectCanvas.width !== previousImageData.width || elements.sourceEffectCanvas.height !== previousImageData.height) {
-                 elements.sourceEffectCanvas.width = previousImageData.width;
-                 elements.sourceEffectCanvas.height = previousImageData.height;
-             }
-             sourceEffectCtx.putImageData(previousImageData, 0, 0);
-             updateHistoryButtonsUI();
-             requestFullUpdate();
-             showMessage("Undo successful.", false, elements.messageBox);
-         } catch(e) { console.error(" handleUndoClick: Error putting undone state on canvas:", e); }
-    }
-    // console.log('[MainApp] handleUndoClick - END');
+// ---------------------------------------------------------------- source panel (pan / zoom)
+function drawSource() {
+    const img = base(), c = $('srcView');
+    if (!img) return;
+    const box = $('srcBox').getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const k = Math.min((box.width - 2) / img.width, (box.height - 2) / img.height);
+    const w = Math.max(1, Math.round(img.width * k)), h = Math.max(1, Math.round(img.height * k));
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, c.width, c.height);
+    const { z, cx, cy } = S.view;
+    const rw = c.width / z, rh = c.height / z, rx = cx * c.width - rw / 2, ry = cy * c.height - rh / 2;
+    g.fillStyle = 'rgba(0,0,0,.5)';
+    g.beginPath(); g.rect(0, 0, c.width, c.height); g.rect(rx, ry, rw, rh); g.fill('evenodd');
+    g.lineWidth = 2 * dpr; g.strokeStyle = '#fff'; g.strokeRect(rx, ry, rw, rh);
+    g.setLineDash([4 * dpr, 4 * dpr]); g.strokeStyle = '#8a63d8'; g.strokeRect(rx, ry, rw, rh);
 }
 
-/**
- * Handles the Redo button click. Uses stateManager.
- */
-function handleRedoClick() {
-    // console.log('[MainApp] handleRedoClick - START');
-     if (!sourceEffectCtx) { return; }
-      const historyInfo = stateManager.getHistoryInfo();
-     if (historyInfo.index >= historyInfo.length - 1) { return; }
-
-    const nextImageData = stateManager.redoState();
-
-     if (nextImageData) {
-         try {
-             if (elements.sourceEffectCanvas.width !== nextImageData.width || elements.sourceEffectCanvas.height !== nextImageData.height) {
-                 elements.sourceEffectCanvas.width = nextImageData.width;
-                 elements.sourceEffectCanvas.height = nextImageData.height;
-             }
-             sourceEffectCtx.putImageData(nextImageData, 0, 0);
-             updateHistoryButtonsUI();
-             requestFullUpdate();
-             showMessage("Redo successful.", false, elements.messageBox);
-        } catch(e) { console.error(" handleRedoClick: Error putting redone state on canvas:", e); }
-    }
-    // console.log('[MainApp] handleRedoClick - END');
+function setView(v, fromSlider) {
+    S.view = { z: Math.min(5, Math.max(0.1, v.z)), cx: Math.min(1.5, Math.max(-0.5, v.cx)), cy: Math.min(1.5, Math.max(-0.5, v.cy)) };
+    if (!fromSlider) $('zoom').value = S.view.z;
+    $('zoomVal').textContent = S.view.z.toFixed(2) + '×';
+    schedule(true);
 }
 
-/**
- * Gets the currently selected effect name and its parameters from the UI controls.
- * (No changes needed here as it only reads UI elements)
- */
-function getCurrentEffectAndParams() {
-     const effect = elements.preEffectSelector?.value || 'none';
-    const params = {
-        intensity: parseInt(elements.preEffectIntensitySlider?.value || 30, 10)
+function setupSourcePointer() {
+    const c = $('srcView');
+    const pts = new Map();
+    let start = null, lastTap = 0, tapHandled = 0;
+    const frac = (e) => { const r = c.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height }; };
+    const snapshot = () => {
+        const list = [...pts.values()];
+        if (list.length >= 2) {
+            const [a, b] = list;
+            return { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), view: { ...S.view } };
+        }
+        return { mx: list[0].x, my: list[0].y, d: 0, view: { ...S.view } };
     };
-    switch (effect) {
-        case 'waveDistortion':
-            params.amplitude = parseInt(elements.preEffectWaveAmplitudeSlider?.value || 10, 10);
-            params.frequency = parseInt(elements.preEffectWaveFrequencySlider?.value || 5, 10);
-            params.phase = parseInt(elements.preEffectWavePhaseSlider?.value || 0, 10) * (Math.PI / 180);
-            params.direction = elements.preEffectWaveDirection?.value || 'horizontal';
-            params.waveType = elements.preEffectWaveType?.value || 'sine';
-            delete params.intensity;
-            break;
-        case 'sliceShift':
-            params.intensity = parseInt(elements.sliceShiftIntensitySlider?.value || 30, 10);
-            params.direction = elements.sliceShiftDirection?.value || 'horizontal';
-            break;
-        case 'pixelSort':
-            params.threshold = parseInt(elements.pixelSortThresholdSlider?.value || 100, 10);
-            params.direction = elements.pixelSortDirection?.value || 'horizontal';
-            params.sortBy = elements.pixelSortBy?.value || 'brightness';
-            delete params.intensity;
-            break;
-        case 'scanLines':
-             params.intensity = parseInt(elements.preEffectIntensitySlider?.value || 50, 10);
-            break;
-        // Effects using generic intensity:
-        case 'noise': case 'channelShift': case 'blockDisplace': case 'invertBlocks': case 'sierpinski': case 'fractalZoom': break;
-    }
-    return { effect, params };
-}
-
-/**
- * Handles changes for TILING sliders. Calls requestFullUpdate.
- * (No changes needed here)
- */
-function handleSliderChange() {
-    if(elements.tilesXValueSpan && elements.tilesXSlider) elements.tilesXValueSpan.textContent = elements.tilesXSlider.value;
-    if(elements.tilesYValueSpan && elements.tilesYSlider) elements.tilesYValueSpan.textContent = elements.tilesYSlider.value;
-    if(elements.skewValueSpan && elements.skewSlider) elements.skewValueSpan.textContent = parseFloat(elements.skewSlider.value).toFixed(1);
-    if(elements.staggerValueSpan && elements.staggerSlider) elements.staggerValueSpan.textContent = parseFloat(elements.staggerSlider.value).toFixed(2);
-    if(elements.scaleValueSpan && elements.scaleSlider) elements.scaleValueSpan.textContent = parseFloat(elements.scaleSlider.value).toFixed(2);
-    if(elements.preTileXValueSpan && elements.preTileXSlider) elements.preTileXValueSpan.textContent = elements.preTileXSlider.value;
-    if(elements.preTileYValueSpan && elements.preTileYSlider) elements.preTileYValueSpan.textContent = elements.preTileYSlider.value;
-    // No need to manually update debug slider spans here, setupSliderListener handles them
-    requestFullUpdate();
-}
-
-/**
- * Handles changes for radio buttons and select dropdowns. Calls relevant UI updates and requestFullUpdate.
- * (No changes needed here)
- */
-function handleOptionChange(event) {
-    const target = event.target;
-    if (!target) return;
-
-    let needsFullUpdate = false;
-    let needsControlVisibilityUpdate = false;
-    let sourceIsTilingShape = false;
-
-    if (target.name === 'tileShape' || target.name === 'mirrorOption') {
-        if(target.name === 'tileShape') {
-             needsControlVisibilityUpdate = true;
-             sourceIsTilingShape = true;
-        } else {
-            needsFullUpdate = true;
-        }
-    }
-    else if (target.id === 'preEffectSelector' || target.closest('#preEffectOptionsContainer')) {
-         if(target.id === 'preEffectSelector') {
-             needsControlVisibilityUpdate = true;
-         }
-         needsFullUpdate = true;
-    }
-
-    if (needsControlVisibilityUpdate) {
-        if (sourceIsTilingShape) {
-             if(elements.tilesXSlider) updateTilingControlsVisibility(elements, handleSliderChange);
-        } else if (target.id === 'preEffectSelector') {
-             if(elements.preEffectSelector) updatePreEffectControlsVisibility(elements);
-        }
-    }
-    if (needsFullUpdate && !sourceIsTilingShape) {
-        requestFullUpdate();
-    }
-}
-
-
-/**
- * Handles the loading of a new image file. Uses stateManager.
- */
-function handleImageLoad(event) {
-    // console.log("[MainApp] handleImageLoad - START");
-    try {
-        if (!elements.messageBox || !elements.sourceEffectCanvas || !elements.imageLoader || !sourceEffectCtx) {
-             console.error(" handleImageLoad: Cannot run - prerequisites missing.");
-             if(elements.imageLoader) elements.imageLoader.value = '';
-             return;
-        }
-
-        const resetApp = () => {
-            // console.log(" handleImageLoad: Calling resetApp (UI reset + state reset).");
-            resetUIState(elements, // Use renamed UI reset function
-                () => updateTilingControlsVisibility(elements, handleSliderChange),
-                () => updatePreEffectControlsVisibility(elements),
-                handleSliderChange,
-                updateHistoryButtonsUI // Pass the specific button update function
-            );
-            stateManager.resetStateData(); // Reset state data via stateManager
-             if (elements.messageBox) showMessage("Ready to load a new image.", false, elements.messageBox);
-             if(elements.imageLoader) elements.imageLoader.value = '';
-        };
-
-        const file = event.target.files?.[0];
-        if (!file) { return; }
-        if (!file.type.startsWith('image/')) {
-            showMessage("Invalid file type.", true, elements.messageBox); resetApp(); return;
-        }
-
-        showMessage("Loading image...", false, elements.messageBox);
-        const originalFileName = file.name;
-        const reader = new FileReader();
-
-        reader.onload = (e) => {
-             if (!e.target?.result) { resetApp(); return; }
-            const img = new Image();
-            img.onload = () => {
-                 if (!img.naturalWidth || !img.naturalHeight) { resetApp(); return; }
-
-                 stateManager.setImageData(img, originalFileName);
-                 stateManager.clearHistoryState();
-
-                 if(elements.outputWidthInput) elements.outputWidthInput.value = String(img.naturalWidth); // Ensure string
-                 if(elements.outputHeightInput) elements.outputHeightInput.value = String(img.naturalHeight); // Ensure string
-                 if(elements.sourcePreview) {
-                     elements.sourcePreview.src = e.target.result;
-                     elements.sourcePreview.classList.remove('hidden');
-                 }
-                 if(elements.sourcePreviewText) elements.sourcePreviewText.classList.add('hidden');
-                 if(elements.sourcePreviewContainer) elements.sourcePreviewContainer.style.cursor = 'grab';
-                 if(elements.sourceZoomSlider) elements.sourceZoomSlider.value = '1.0';
-                 if(elements.sourceZoomValueSpan) elements.sourceZoomValueSpan.textContent = '1.0';
-
-                 requestAnimationFrame(() => {
-                    if (!sourceEffectCtx) { resetApp(); return; }
-
-                    const { clampedX, clampedY } = updateSourcePreviewTransform(elements, stateManager.getState());
-                    stateManager.setCurrentOffsets(clampedX, clampedY);
-
-                    const {width: initialWidth, height: initialHeight} = stateManager.getOriginalDimensions();
-                    elements.sourceEffectCanvas.width = initialWidth;
-                    elements.sourceEffectCanvas.height = initialHeight;
-
-                    if (redrawSourceCanvasWithEffect()) {
-                        try {
-                             const initialImageData = sourceEffectCtx.getImageData(0, 0, initialWidth, initialHeight);
-                             stateManager.pushHistoryState(initialImageData);
-                             updateHistoryButtonsUI();
-                        } catch(histError) { console.error(" History init error:", histError); resetApp(); return; }
-                    } else { console.error(" Initial redraw FAILED."); resetApp(); return; }
-
-                    if(elements.saveButton) elements.saveButton.disabled = false;
-                    if(elements.applyEffectButton) elements.applyEffectButton.disabled = false;
-                    elements.tileShapeOptions?.forEach(opt => opt.disabled = false);
-                    elements.mirrorOptions?.forEach(opt => opt.disabled = false);
-                    elements.sliders?.forEach(s => { if(s) s.disabled = false; }); // Includes debug sliders
-                    elements.selects?.forEach(s => { if(s) s.disabled = false; });
-                    if(elements.outputWidthInput) elements.outputWidthInput.disabled = false;
-                    if(elements.outputHeightInput) elements.outputHeightInput.disabled = false;
-                    if(elements.keepAspectRatioCheckbox) elements.keepAspectRatioCheckbox.disabled = false;
-
-                    updateTilingControlsVisibility(elements, handleSliderChange);
-                    updatePreEffectControlsVisibility(elements);
-                    requestFullUpdate();
-                    showMessage('Image loaded. Adjust effect/tiling controls.', false, elements.messageBox);
-                });
-            };
-            img.onerror = () => { resetApp(); };
-            img.src = e.target.result;
-        };
-        reader.onerror = () => { resetApp(); };
-        reader.readAsDataURL(file);
-
-    } catch (error) {
-        console.error("[MainApp] UNEXPECTED ERROR in handleImageLoad:", error);
-        showMessage("A critical error occurred during image loading. Please check console.", true, elements.messageBox);
-         try { resetApp(); } catch (resetError) { /* ignore */ }
-    }
-    // console.log("[MainApp] handleImageLoad - END");
-}
-
-
-/**
- * Handles saving the final processed image. Uses stateManager.
- */
-function saveImage() {
-    // console.log("[MainApp] saveImage called.");
-     if (!elements.canvas || (!stateManager.getCurrentImage() && stateManager.getHistoryInfo().length === 0)) {
-        showMessage("Cannot save: No image processed yet.", true, elements.messageBox); return;
-    }
-     if (stateManager.isProcessing()) { showMessage("Cannot save while processing.", true, elements.messageBox); return; }
-
-    try {
-        const finalCanvas = elements.canvas;
-        const outputWidth = parseInt(elements.outputWidthInput?.value, 10) || finalCanvas.width;
-        const outputHeight = parseInt(elements.outputHeightInput?.value, 10) || finalCanvas.height;
-
-        if (isNaN(outputWidth) || isNaN(outputHeight) || outputWidth <= 0 || outputHeight <= 0) { throw new Error("Invalid output dimensions."); }
-
-        let canvasToSave = finalCanvas;
-        if (outputWidth !== finalCanvas.width || outputHeight !== finalCanvas.height) {
-            const tempSaveCanvas = document.createElement('canvas'); tempSaveCanvas.width = outputWidth; tempSaveCanvas.height = outputHeight;
-            const tempCtx = tempSaveCanvas.getContext('2d');
-            if (!tempCtx) throw new Error("Could not create temporary context for saving.");
-            tempCtx.imageSmoothingEnabled = true; tempCtx.imageSmoothingQuality = 'high';
-            tempCtx.drawImage(finalCanvas, 0, 0, finalCanvas.width, finalCanvas.height, 0, 0, outputWidth, outputHeight);
-            canvasToSave = tempSaveCanvas;
-        }
-
-        const dataURL = canvasToSave.toDataURL('image/png');
-        const link = document.createElement('a');
-        const baseName = stateManager.getOriginalFileName().replace(/\.[^/.]+$/, "");
-        link.download = `${baseName}_MeltMixPix.png`;
-        link.href = dataURL; link.click();
-        showMessage("Image saved successfully!", false, elements.messageBox);
-
-    } catch (error) { showMessage(`Error saving image: ${error.message || 'Unknown error'}.`, true, elements.messageBox); }
-}
-
-// --- Event Listeners Setup ---
-function setupEventListeners() {
-     console.log("[MainApp] setupEventListeners - START");
-    if (!elements.imageLoader) { return; }
-
-    // *** Ensure imageLoader listener is setup ***
-    // console.log(" setupEventListeners: Attaching 'change' listener to elements.imageLoader:", elements.imageLoader);
-    elements.imageLoader.addEventListener('change', handleImageLoad);
-    // console.log(" setupEventListeners: 'change' listener attached to imageLoader.");
-
-
-    elements.saveButton?.addEventListener('click', saveImage);
-
-    // shared image shelf (snicker02.github.io/shared/bridge.js)
-    const shelfBtn = document.getElementById('shelfBtn');
-    if (window.SnickerShelf && shelfBtn) {
-        window.SnickerShelf.mount({
-            app: 'MeltMixPix',
-            button: shelfBtn,
-            onImage: (file) => handleImageLoad({ target: { files: [file] } }),
-            getImage: () => {
-                if (!elements.saveButton || elements.saveButton.disabled) throw new Error('load an image first');
-                return new Promise((res, rej) => elements.canvas.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'));
-            },
-            getMeta: () => ({ name: stateManager.getOriginalFileName().replace(/\.[^/.]+$/, '') + '_MeltMixPix.png' }),
-        });
-    } else if (shelfBtn) {
-        shelfBtn.hidden = true;
-    }
-    elements.applyEffectButton?.addEventListener('click', handleApplyEffectClick);
-    elements.undoButton?.addEventListener('click', handleUndoClick);
-    elements.redoButton?.addEventListener('click', handleRedoClick);
-
-    elements.tileShapeOptions?.forEach(opt => opt.addEventListener('change', handleOptionChange));
-    elements.mirrorOptions?.forEach(opt => opt.addEventListener('change', handleOptionChange));
-
-    const tilingSliders = [
-        elements.tilesXSlider, elements.tilesYSlider, elements.skewSlider,
-        elements.staggerSlider, elements.scaleSlider, elements.preTileXSlider, elements.preTileYSlider
-    ];
-    // Use handleSliderChange which calls requestFullUpdate
-    tilingSliders.forEach(slider => { if(slider) slider.addEventListener('input', handleSliderChange); });
-
-    elements.preEffectSelector?.addEventListener('change', handleOptionChange);
-
-    // Use setupSliderListener which calls requestFullUpdate
-    setupSliderListener(elements.preEffectIntensitySlider, elements.preEffectIntensityValue, requestFullUpdate);
-    setupSliderListener(elements.preEffectWaveAmplitudeSlider, elements.preEffectWaveAmplitudeValue, requestFullUpdate);
-    setupSliderListener(elements.preEffectWaveFrequencySlider, elements.preEffectWaveFrequencyValue, requestFullUpdate);
-    setupSliderListener(elements.preEffectWavePhaseSlider, elements.preEffectWavePhaseValue, requestFullUpdate, val => val + '°');
-    setupSliderListener(elements.sliceShiftIntensitySlider, elements.sliceShiftIntensityValue, requestFullUpdate);
-    setupSliderListener(elements.pixelSortThresholdSlider, elements.pixelSortThresholdValue, requestFullUpdate);
-
-    const effectSelects = [
-        elements.preEffectWaveDirection, elements.preEffectWaveType,
-        elements.sliceShiftDirection, elements.pixelSortDirection, elements.pixelSortBy
-    ];
-    effectSelects.forEach(select => { if(select) select.addEventListener('change', handleOptionChange); });
-
-    // Source Zoom - uses stateManager
-    if (elements.sourceZoomSlider) {
-         setupSliderListener(
-             elements.sourceZoomSlider, elements.sourceZoomValueSpan,
-             () => {
-                 stateManager.setZoomLevel(parseFloat(elements.sourceZoomSlider.value));
-                 const { clampedX, clampedY } = updateSourcePreviewTransform(elements, stateManager.getState());
-                 stateManager.setCurrentOffsets(clampedX, clampedY);
-                 requestFullUpdate();
-             },
-             val => parseFloat(val).toFixed(1)
-         );
-    }
-
-    // Output Dimensions - uses stateManager
-    const dimensionChangeHandler = (e) => {
-        const changedInput = e.target;
-        if (!stateManager.getCurrentImage() || !elements.keepAspectRatioCheckbox?.checked) return;
-        const newValue = parseInt(changedInput.value, 10);
-        if (isNaN(newValue) || newValue <= 0) return;
-        const aspectRatio = stateManager.getOriginalAspectRatio();
-        if (!aspectRatio) return;
-        if (changedInput === elements.outputWidthInput && elements.outputHeightInput) {
-            elements.outputHeightInput.value = String(Math.round(newValue / aspectRatio));
-        } else if (changedInput === elements.outputHeightInput && elements.outputWidthInput) {
-            elements.outputWidthInput.value = String(Math.round(newValue * aspectRatio));
-        }
-    };
-    elements.outputWidthInput?.addEventListener('input', dimensionChangeHandler);
-    elements.outputHeightInput?.addEventListener('input', dimensionChangeHandler);
-    elements.keepAspectRatioCheckbox?.addEventListener('change', () => {
-        if (elements.keepAspectRatioCheckbox?.checked && stateManager.getCurrentImage() && elements.outputWidthInput) {
-             dimensionChangeHandler({ target: elements.outputWidthInput });
+    c.addEventListener('pointerdown', (e) => {
+        if (!base()) return;
+        try { c.setPointerCapture(e.pointerId); } catch (err) { /* synthetic or already-ended pointer */ }
+        pts.set(e.pointerId, frac(e));
+        start = snapshot(); c.classList.add('drag');
+        if (e.pointerType !== 'mouse' && pts.size === 1) {
+            const now = performance.now();
+            if (now - lastTap < 320 && now - tapHandled > 400) { tapHandled = now; setView({ z: 1, cx: 0.5, cy: 0.5 }); }
+            lastTap = now;
         }
     });
-
-    // Panning Listeners - uses stateManager
-    if (elements.sourcePreviewContainer) {
-         elements.sourcePreviewContainer.addEventListener('mousedown', (e) => {
-             if (!stateManager.getCurrentImage() || e.button !== 0) return;
-             if (e.target === elements?.sourcePreview) { e.preventDefault(); }
-             stateManager.setDragging(true, e.pageX, e.pageY);
-             if(elements?.sourcePreviewContainer) { elements.sourcePreviewContainer.style.cursor = 'grabbing'; }
-         });
-         document.addEventListener('mousemove', (e) => {
-             if (!stateManager.isDragging()) return;
-             const panState = stateManager.getPanState();
-             const dx = e.pageX - panState.dragStartX;
-             const dy = e.pageY - panState.dragStartY;
-             const newOffsetX = panState.startOffsetX + dx;
-             const newOffsetY = panState.startOffsetY + dy;
-             stateManager.updatePanOffsets(newOffsetX, newOffsetY);
-             const { clampedX, clampedY } = updateSourcePreviewTransform(elements, stateManager.getState());
-             if (newOffsetX !== clampedX || newOffsetY !== clampedY) {
-                 stateManager.setCurrentOffsets(clampedX, clampedY);
-             }
-         });
-         const endPanHandler = () => {
-             if (stateManager.isDragging()) {
-                 stateManager.setDragging(false);
-                 if(elements?.sourcePreviewContainer) { elements.sourcePreviewContainer.style.cursor = 'grab'; }
-                 requestFullUpdate();
-             }
-         };
-         document.addEventListener('mouseup', endPanHandler);
-         document.addEventListener('mouseleave', endPanHandler);
-     }
-     // console.log("[MainApp] setupEventListeners - END");
+    c.addEventListener('pointermove', (e) => {
+        if (!pts.has(e.pointerId)) return;
+        pts.set(e.pointerId, frac(e));
+        const s = snapshot();
+        // keep the snapshot consistent if a finger was added
+        if ((s.d > 0) !== (start.d > 0)) { start = s; return; }
+        const v = { ...start.view };
+        v.cx = start.view.cx + (s.mx - start.mx);
+        v.cy = start.view.cy + (s.my - start.my);
+        if (s.d > 0 && start.d > 0) v.z = start.view.z * (s.d / start.d);
+        setView(v);
+    });
+    const end = (e) => {
+        pts.delete(e.pointerId);
+        if (pts.size) start = snapshot(); else c.classList.remove('drag');
+    };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+    c.addEventListener('dblclick', () => setView({ z: 1, cx: 0.5, cy: 0.5 }));
+    c.addEventListener('wheel', (e) => {
+        if (!base()) return;
+        e.preventDefault();
+        setView({ ...S.view, z: S.view.z * Math.exp(-e.deltaY * 0.0015) });
+    }, { passive: false });
 }
 
+// ---------------------------------------------------------------- history
+function pushHistory(img, view) {
+    if (S.index >= 0) S.history[S.index].view = { ...S.view };
+    S.history = S.history.slice(0, S.index + 1);
+    S.history.push({ img, view: { ...view } });
+    if (S.history.length > MAX_HISTORY) S.history.shift();
+    S.index = S.history.length - 1;
+    S.view = { ...view };
+    syncHistory();
+}
+function goHistory(d) {
+    const i = S.index + d;
+    if (i < 0 || i >= S.history.length) return;
+    S.history[S.index].view = { ...S.view };
+    S.index = i;
+    setView(S.history[i].view);
+    syncHistory();
+    toast(d < 0 ? 'Undo' : 'Redo');
+}
+function syncHistory() {
+    $('undoBtn').disabled = S.index <= 0;
+    $('redoBtn').disabled = S.index >= S.history.length - 1;
+    const { w, h } = workSize();
+    $('srcInfo').textContent = `Source ${w} × ${h}` + (S.index > 0 ? `  ·  ${S.index} effect${S.index > 1 ? 's' : ''} applied` : '');
+    $('zoom').value = S.view.z; $('zoomVal').textContent = S.view.z.toFixed(2) + '×';
+    schedule(true);
+}
 
-// --- Initial Application State Setup ---
-function initializeApp() {
-     console.log("[MainApp] initializeApp - START");
+async function applyEffect() {
+    if (S.effect === 'none' || !base()) return;
+    busy(true); await nextFrame();
+    try {
+        const { w, h } = workSize();
+        const baked = effected(w, h);
+        const label = EFFECTS[S.effect].label;
+        pushHistory(baked, { z: 1, cx: 0.5, cy: 0.5 });
+        setEffect('none');
+        toast(`${label} applied — pick another effect to stack on top`);
+    } finally { busy(false); }
+}
 
-     // --- Populate the 'elements' object ---
-      try {
-            elements = {
-                imageLoader: document.getElementById('imageLoader'),
-                saveButton: document.getElementById('saveButton'),
-                messageBox: document.getElementById('messageBox'),
-                outputWidthInput: document.getElementById('outputWidth'),
-                outputHeightInput: document.getElementById('outputHeight'),
-                keepAspectRatioCheckbox: document.getElementById('keepAspectRatio'),
-                sourcePreviewContainer: document.getElementById('sourcePreviewContainer'),
-                sourcePreview: document.getElementById('sourcePreview'),
-                sourcePreviewText: document.getElementById('sourcePreviewText'),
-                finalPreviewContainer: document.getElementById('finalPreviewContainer'),
-                finalPreview: document.getElementById('finalPreview'),
-                finalPreviewText: document.getElementById('finalPreviewText'),
-                mirrorCanvas: document.getElementById('mirrorCanvas'),
-                preTileCanvas: document.getElementById('preTileCanvas'),
-                canvas: document.getElementById('imageCanvas'),
-                sourceEffectCanvas: document.getElementById('sourceEffectCanvas'),
-                applyEffectButton: document.getElementById('applyEffectButton'),
-                undoButton: document.getElementById('undoButton'),
-                redoButton: document.getElementById('redoButton'),
-                sourceZoomSlider: document.getElementById('sourceZoom'),
-                sourceZoomValueSpan: document.getElementById('sourceZoomValue'),
-                tileShapeOptions: document.querySelectorAll('input[name="tileShape"]'),
-                mirrorOptions: document.querySelectorAll('input[name="mirrorOption"]'),
-                tilesXSlider: document.getElementById('tilesX'),
-                tilesYSlider: document.getElementById('tilesY'),
-                skewSlider: document.getElementById('skewFactor'),
-                staggerSlider: document.getElementById('staggerOffset'),
-                scaleSlider: document.getElementById('tileScale'),
-                preTileXSlider: document.getElementById('preTileX'),
-                preTileYSlider: document.getElementById('preTileY'),
-                tilesXValueSpan: document.getElementById('tilesXValue'),
-                tilesYValueSpan: document.getElementById('tilesYValue'),
-                skewValueSpan: document.getElementById('skewValue'),
-                staggerValueSpan: document.getElementById('staggerValue'),
-                scaleValueSpan: document.getElementById('scaleValue'),
-                preTileXValueSpan: document.getElementById('preTileXValue'),
-                preTileYValueSpan: document.getElementById('preTileYValue'),
-                skewControl: document.getElementById('skewControl'),
-                staggerControl: document.getElementById('staggerControl'),
-                tilesXLabel: document.getElementById('tilesXLabel'),
-                tilesYLabel: document.getElementById('tilesYLabel'),
-                scaleLabel: document.getElementById('scaleLabel'),
-                tilesXYHelpText: document.getElementById('tilesXYHelpText'),
-                preEffectSelector: document.getElementById('preEffectSelector'),
-                preEffectOptionsContainer: document.getElementById('preEffectOptionsContainer'),
-                preEffectIntensityControl: document.getElementById('preEffectIntensityControl'),
-                preEffectIntensitySlider: document.getElementById('preEffectIntensitySlider'),
-                preEffectIntensityValue: document.getElementById('preEffectIntensityValue'),
-                preEffectRealtimeWarning: document.getElementById('preEffectRealtimeWarning'),
-                preEffectWaveDistortionOptions: document.getElementById('preEffectWaveDistortionOptions'),
-                preEffectWaveAmplitudeSlider: document.getElementById('preEffectWaveAmplitudeSlider'),
-                preEffectWaveAmplitudeValue: document.getElementById('preEffectWaveAmplitudeValue'),
-                preEffectWaveFrequencySlider: document.getElementById('preEffectWaveFrequencySlider'),
-                preEffectWaveFrequencyValue: document.getElementById('preEffectWaveFrequencyValue'),
-                preEffectWavePhaseSlider: document.getElementById('preEffectWavePhaseSlider'),
-                preEffectWavePhaseValue: document.getElementById('preEffectWavePhaseValue'),
-                preEffectWaveDirection: document.getElementById('preEffectWaveDirection'),
-                preEffectWaveType: document.getElementById('preEffectWaveType'),
-                sliceShiftOptions: document.getElementById('sliceShiftOptions'),
-                sliceShiftDirection: document.getElementById('sliceShiftDirection'),
-                sliceShiftIntensitySlider: document.getElementById('sliceShiftIntensitySlider'),
-                sliceShiftIntensityValue: document.getElementById('sliceShiftIntensityValue'),
-                pixelSortOptions: document.getElementById('pixelSortOptions'),
-                pixelSortThresholdSlider: document.getElementById('pixelSortThresholdSlider'),
-                pixelSortThresholdValue: document.getElementById('pixelSortThresholdValue'),
-                pixelSortDirection: document.getElementById('pixelSortDirection'),
-                pixelSortBy: document.getElementById('pixelSortBy'),
-                // Debug Slider Elements - REMOVED FROM THIS REVERTED VERSION
-                // Advanced Toggle Elements - REMOVED FROM THIS REVERTED VERSION
-                sliders: [],
-                selects: []
-            };
-            console.log(" initializeApp: Elements object populated.");
+// ---------------------------------------------------------------- loading
+function fitWork(img) {
+    const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+    const k = Math.min(1, MAX_WORK / Math.max(iw, ih));
+    const c = newCanvas(Math.max(1, Math.round(iw * k)), Math.max(1, Math.round(ih * k)));
+    const g = c.getContext('2d');
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+    g.drawImage(img, 0, 0, c.width, c.height);
+    return { canvas: c, scaled: k < 1, iw, ih };
+}
 
-            // --- Populate grouped sliders/selects arrays ---
-            console.log(" initializeApp: Grouping sliders...");
-             // Revert to version WITHOUT debug sliders
-            elements.sliders = [
-                elements.tilesXSlider, elements.tilesYSlider, elements.skewSlider, elements.staggerSlider,
-                elements.scaleSlider, elements.preTileXSlider, elements.preTileYSlider, elements.sourceZoomSlider,
-                elements.preEffectIntensitySlider, elements.preEffectWaveAmplitudeSlider,
-                elements.preEffectWaveFrequencySlider, elements.preEffectWavePhaseSlider,
-                elements.sliceShiftIntensitySlider, elements.pixelSortThresholdSlider
-                // Debug sliders removed from this list
-            ].filter(el => el !== null);
-            console.log(" initializeApp: Sliders grouped successfully.");
+function startWith(canvas, name) {
+    S.history = []; S.index = -1;
+    S.name = name || 'image';
+    pushHistory(canvas, { z: 1, cx: 0.5, cy: 0.5 });
+    setOutSize(canvas.width, canvas.height);
+    setView({ z: 1, cx: 0.5, cy: 0.5 });
+}
 
-            console.log(" initializeApp: Grouping selects...");
-            elements.selects = [
-                elements.preEffectSelector, elements.preEffectWaveDirection, elements.preEffectWaveType,
-                elements.sliceShiftDirection, elements.pixelSortDirection, elements.pixelSortBy
-            ].filter(el => el !== null);
-            console.log(" initializeApp: Selects grouped successfully.");
+async function loadFile(file) {
+    if (!file) return;
+    if (!/^image\//.test(file.type) && !/\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name || '')) { toast('That file is not an image.', true); return; }
+    try {
+        const url = URL.createObjectURL(file);
+        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('could not decode')); i.src = url; });
+        URL.revokeObjectURL(url);
+        const r = fitWork(img);
+        startWith(r.canvas, (file.name || 'image').replace(/\.[^.]+$/, ''));
+        toast(r.scaled ? `Loaded ${file.name || 'image'} (scaled from ${r.iw} × ${r.ih} to ${r.canvas.width} × ${r.canvas.height})` : `Loaded ${file.name || 'image'}`);
+    } catch (e) {
+        toast('Could not load that image: ' + e.message, true);
+    }
+}
 
-            console.log(` initializeApp: Grouped ${elements.sliders.length} sliders and ${elements.selects.length} selects.`);
+/** A colourful built-in picture so there is something to play with before you open your own. */
+function demoImage() {
+    const W = 1200, H = 900, c = newCanvas(W, H), g = c.getContext('2d');
+    const bg = g.createLinearGradient(0, 0, W, H);
+    bg.addColorStop(0, '#1b0b3a'); bg.addColorStop(0.5, '#a3245f'); bg.addColorStop(1, '#f6a21e');
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    const cols = ['#ffd23f', '#3bceac', '#0ead69', '#ee4266', '#540d6e', '#4cc9f0', '#f72585', '#ffffff'];
+    let s = 7;
+    const r = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+    for (let i = 0; i < 46; i++) {
+        const x = r() * W, y = r() * H, rad = 20 + r() * 150;
+        const gr = g.createRadialGradient(x - rad / 3, y - rad / 3, rad / 8, x, y, rad);
+        gr.addColorStop(0, '#fff'); gr.addColorStop(0.25, cols[i % cols.length]); gr.addColorStop(1, cols[(i + 3) % cols.length]);
+        g.globalAlpha = 0.85; g.fillStyle = gr;
+        g.beginPath(); g.arc(x, y, rad, 0, Math.PI * 2); g.fill();
+        g.globalAlpha = 1; g.lineWidth = 4; g.strokeStyle = 'rgba(0,0,0,.6)'; g.stroke();
+    }
+    g.lineWidth = 10; g.strokeStyle = 'rgba(255,255,255,.75)';
+    for (let i = 0; i < 6; i++) {
+        g.beginPath();
+        for (let x = 0; x <= W; x += 10) { const y = H * (i + 0.5) / 6 + Math.sin(x / 90 + i) * 40; if (x) g.lineTo(x, y); else g.moveTo(x, y); }
+        g.stroke();
+    }
+    g.font = 'bold 120px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.lineJoin = 'round'; g.lineWidth = 12; g.strokeStyle = '#000'; g.strokeText('MeltMixPix', W / 2, H / 2);
+    g.fillStyle = '#fff'; g.fillText('MeltMixPix', W / 2, H / 2);
+    return c;
+}
 
-            // --- Get initial context ---
-            console.log(" initializeApp: Getting sourceEffectCtx...");
-            sourceEffectCtx = elements.sourceEffectCanvas?.getContext('2d', { willReadFrequently: true });
-            if (!sourceEffectCtx) {
-                console.error(" initializeApp: CRITICAL - Failed to get context!");
-                if (elements.messageBox) showMessage("Initialization Error: Canvas context.", true, elements.messageBox);
-                return;
-            }
-            console.log(" initializeApp: sourceEffectCtx obtained.");
+// ---------------------------------------------------------------- output size
+function setOutSize(w, h) {
+    const k = Math.min(1, MAX_OUT / Math.max(w, h));
+    S.out.w = Math.max(16, Math.round(w * k));
+    S.out.h = Math.max(16, Math.round(h * k));
+    $('outW').value = S.out.w; $('outH').value = S.out.h;
+    schedule(false);
+}
+function sourceAspect() { const { w, h } = workSize(); return w / h; }
+function onOutInput(which) {
+    let w = Math.round(+$('outW').value) || S.out.w, h = Math.round(+$('outH').value) || S.out.h;
+    if (S.out.keep) {
+        const a = sourceAspect();
+        if (which === 'w') h = Math.round(w / a); else w = Math.round(h * a);
+    }
+    w = Math.min(MAX_OUT, Math.max(16, w)); h = Math.min(MAX_OUT, Math.max(16, h));
+    S.out.w = w; S.out.h = h;
+    if (which === 'w') $('outH').value = h; else $('outW').value = w;
+    schedule(false);
+}
+function sizePreset(p) {
+    const { w, h } = workSize(), a = w / h;
+    const long = (L) => (a >= 1 ? [L, Math.round(L / a)] : [Math.round(L * a), L]);
+    let r;
+    if (p === 'source') r = [w, h];
+    else if (p === 'x2') r = [w * 2, h * 2];
+    else if (p === 'square') { const L = Math.max(S.out.w, S.out.h); r = [L, L]; $('keepAspect').checked = S.out.keep = false; }
+    else r = long(+p);
+    if (p !== 'square' && !S.out.keep) { $('keepAspect').checked = S.out.keep = true; }
+    setOutSize(r[0], r[1]);
+}
 
-            // --- Reset State and UI ---
-            console.log(" initializeApp: Resetting stateManager data...");
-            stateManager.resetStateData();
-            console.log(" initializeApp: stateManager data reset.");
+// ---------------------------------------------------------------- save / shelf
+async function save() {
+    if (!base()) return;
+    try {
+        const out = await renderFull();
+        const blob = await new Promise((res, rej) => out.toBlob((b) => (b ? res(b) : rej(new Error('PNG encode failed'))), 'image/png'));
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `MeltMixPix ${S.name}.png`;   // snicker-ui.js renames it to "MeltMixPix YYMMDDHHmm.png"
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        toast(`Saved ${S.out.w} × ${S.out.h} PNG`);
+    } catch (e) { toast('Save failed: ' + e.message, true); }
+}
 
-            console.log(" initializeApp: Resetting UI...");
-            resetUIState(elements,
-                () => updateTilingControlsVisibility(elements, handleSliderChange),
-                () => updatePreEffectControlsVisibility(elements),
-                handleSliderChange,
-                updateHistoryButtonsUI
-            );
-            console.log(" initializeApp: UI reset complete.");
+function setupShelf() {
+    const btn = $('shelfBtn');
+    if (!window.SnickerShelf) { btn.hidden = true; $('shelfSaveBtn').hidden = true; return; }
+    const getImage = async () => {
+        if (!base()) throw new Error('load an image first');
+        const out = await renderFull();
+        return new Promise((res, rej) => out.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'));
+    };
+    window.SnickerShelf.mount({
+        app: 'MeltMixPix', button: btn,
+        onImage: (file) => loadFile(file),
+        getImage,
+        getMeta: () => ({ name: `${S.name}_MeltMixPix.png` }),
+    });
+    $('shelfSaveBtn').addEventListener('click', async () => {
+        try {
+            if (typeof window.SnickerShelf.put !== 'function') { btn.click(); return; }
+            await window.SnickerShelf.put(await getImage(), { app: 'MeltMixPix', name: `${S.name}_MeltMixPix.png` });
+            toast('Saved to the shelf');
+        } catch (e) { toast('Shelf: ' + e.message, true); }
+    });
+}
 
-            // --- Setup Event Listeners ---
-            console.log(" initializeApp: Setting up event listeners...");
-            setupEventListeners();
-            console.log(" initializeApp: Event listeners setup complete.");
-
-            // --- Final Initial UI State ---
-            updateHistoryButtonsUI();
-            showMessage("Load an image to begin.", false, elements.messageBox);
-            console.log("[MainApp] initializeApp - END");
-
-        } catch (error) {
-             console.error("***** CRITICAL ERROR DURING INITIALIZEAPP *****", error);
-             showMessage("Initialization failed critically. Check console.", true, elements.messageBox || null);
+// ---------------------------------------------------------------- effect UI
+function fmt(d, v) {
+    const n = +v;
+    const s = d.step < 1 ? n.toFixed(d.step < 0.1 ? 2 : 1) : String(Math.round(n));
+    return s + (d.unit || '');
+}
+function setEffect(id) {
+    S.effect = id;
+    $('effectSel').value = id;
+    if (!S.params[id]) S.params[id] = defaultParams(id);
+    const fx = EFFECTS[id], box = $('effectParams');
+    box.textContent = '';
+    for (const d of fx.params) {
+        const row = document.createElement('div');
+        row.className = 'row';
+        const lab = document.createElement('label');
+        lab.textContent = d.label; lab.htmlFor = 'fx_' + d.id;
+        row.appendChild(lab);
+        let input;
+        if (d.type === 'range') {
+            input = document.createElement('input');
+            Object.assign(input, { type: 'range', min: d.min, max: d.max, step: d.step, value: S.params[id][d.id] });
+            const out = document.createElement('output');
+            out.textContent = fmt(d, input.value);
+            input.addEventListener('input', () => { S.params[id][d.id] = +input.value; out.textContent = fmt(d, input.value); schedule(true); });
+            row.append(input, out);
+        } else if (d.type === 'select') {
+            input = document.createElement('select');
+            for (const [v, l] of d.options) input.add(new Option(l, v));
+            input.value = S.params[id][d.id];
+            input.addEventListener('change', () => { S.params[id][d.id] = input.value; schedule(true); });
+            row.appendChild(input);
+        } else {
+            input = document.createElement('input');
+            input.type = 'checkbox'; input.checked = !!S.params[id][d.id];
+            input.addEventListener('change', () => { S.params[id][d.id] = input.checked; schedule(true); });
+            row.appendChild(input);
         }
+        input.id = 'fx_' + d.id;
+        box.appendChild(row);
+    }
+    $('rerollBtn').hidden = !fx.seeded;
+    $('applyBtn').disabled = id === 'none';
+    schedule(true);
 }
 
-// --- Start the application ---
-document.addEventListener('DOMContentLoaded', initializeApp);
+// ---------------------------------------------------------------- tiling UI
+function chipGroup(boxId, items, current, onPick) {
+    const box = $(boxId);
+    box.textContent = '';
+    for (const [v, l] of items) {
+        const b = document.createElement('button');
+        b.className = 'chip' + (v === current ? ' on' : '');
+        b.textContent = l; b.dataset.v = v;
+        b.addEventListener('click', () => {
+            box.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === b));
+            onPick(v);
+        });
+        box.appendChild(b);
+    }
+}
+const TILE_SLIDERS = [
+    ['tilesX', 'tilesX', (v) => String(v | 0)], ['tilesY', 'tilesY', (v) => String(v | 0)],
+    ['tileScale', 'scale', (v) => (+v).toFixed(2)], ['skew', 'skew', (v) => (+v).toFixed(1)],
+    ['stagger', 'stagger', (v) => (+v).toFixed(2)], ['preX', 'preX', (v) => String(v | 0)], ['preY', 'preY', (v) => String(v | 0)],
+];
+function syncTileUI() {
+    for (const [id, key, f] of TILE_SLIDERS) { $(id).value = S.tile[key]; $(id + 'Val').textContent = f(S.tile[key]); }
+    const L = shapeLabels(S.tile.shape);
+    $('tilesXLab').textContent = L.x; $('tilesYLab').textContent = L.y; $('scaleLab').textContent = L.scale;
+    $('secTiling').classList.toggle('showskew', !!L.skew);
+}
+function setShape(shape) {
+    S.tile.shape = shape;
+    S.tile.scale = defaultScale(shape);
+    syncTileUI();
+    schedule(false);
+}
+
+// ---------------------------------------------------------------- phone tabs
+function setupTabs() {
+    const panel = $('panel');
+    const sections = [...panel.querySelectorAll(':scope > section')];
+    const bar = document.createElement('nav');
+    bar.id = 'tabbar';
+    panel.prepend(bar);
+    const pick = (sec) => {
+        sections.forEach((s) => s.classList.toggle('tabon', s === sec));
+        bar.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.sec === sec.id));
+        store('meltmixpix.tab', sec.id);
+        drawSource();
+    };
+    for (const s of sections) {
+        const b = document.createElement('button');
+        b.textContent = s.dataset.tab; b.dataset.sec = s.id;
+        b.addEventListener('click', () => pick(s));
+        bar.appendChild(b);
+    }
+    pick(sections.find((s) => s.id === store('meltmixpix.tab')) || sections[0]);
+    const mq = window.matchMedia('(max-width: 760px), (max-height: 500px) and (orientation: landscape)');
+    const apply = () => { document.body.classList.toggle('tabbed', mq.matches); schedule(false); };
+    mq.addEventListener('change', apply);
+    apply();
+}
+
+// ---------------------------------------------------------------- wiring
+function init() {
+    $('appVersion').textContent = 'v' + VERSION;
+
+    for (const [id, fx] of Object.entries(EFFECTS)) $('effectSel').add(new Option(fx.label, id));
+    $('effectSel').addEventListener('change', () => setEffect($('effectSel').value));
+    $('rerollBtn').addEventListener('click', () => { S.seed = (Math.random() * 2 ** 31) >>> 0 || 1; schedule(true); });
+    $('applyBtn').addEventListener('click', applyEffect);
+
+    chipGroup('shapeGrid', SHAPES, S.tile.shape, setShape);
+    chipGroup('mirrorGrid', [['none', 'None'], ['horizontal', 'Horizontal'], ['vertical', 'Vertical'], ['both', 'Both']], S.tile.mirror,
+        (v) => { S.tile.mirror = v; schedule(false); });
+    for (const [id, key, f] of TILE_SLIDERS) {
+        $(id).addEventListener('input', () => { S.tile[key] = +$(id).value; $(id + 'Val').textContent = f($(id).value); schedule(false); });
+    }
+    syncTileUI();
+
+    $('zoom').addEventListener('input', () => setView({ ...S.view, z: +$('zoom').value }, true));
+    $('resetViewBtn').addEventListener('click', () => setView({ z: 1, cx: 0.5, cy: 0.5 }));
+    setupSourcePointer();
+
+    $('outW').addEventListener('change', () => onOutInput('w'));
+    $('outH').addEventListener('change', () => onOutInput('h'));
+    $('keepAspect').addEventListener('change', () => { S.out.keep = $('keepAspect').checked; if (S.out.keep) onOutInput('w'); });
+    $('sizePresets').addEventListener('click', (e) => { const b = e.target.closest('[data-size]'); if (b) sizePreset(b.dataset.size); });
+
+    const open = () => $('fileInput').click();
+    $('openBtn').addEventListener('click', open);
+    $('openBtn2').addEventListener('click', open);
+    $('fileInput').addEventListener('change', (e) => { loadFile(e.target.files[0]); e.target.value = ''; });
+    $('undoBtn').addEventListener('click', () => goHistory(-1));
+    $('redoBtn').addEventListener('click', () => goHistory(1));
+    $('saveBtn').addEventListener('click', save);
+    $('saveBtn2').addEventListener('click', save);
+
+    // drop / paste an image anywhere
+    window.addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('dragover'); });
+    window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dragover'); });
+    window.addEventListener('drop', (e) => {
+        e.preventDefault(); document.body.classList.remove('dragover');
+        const f = [...(e.dataTransfer?.files || [])].find((x) => /^image\//.test(x.type));
+        if (f) loadFile(f);
+    });
+    window.addEventListener('paste', (e) => {
+        const it = [...(e.clipboardData?.items || [])].find((x) => /^image\//.test(x.type));
+        if (it) loadFile(it.getAsFile());
+    });
+
+    window.addEventListener('keydown', (e) => {
+        const tag = (e.target.tagName || '').toLowerCase();
+        if (tag === 'input' && e.target.type === 'number') return;
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); goHistory(e.shiftKey ? 1 : -1); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); goHistory(1); }
+    });
+
+    new ResizeObserver(() => schedule(false)).observe($('viewWrap'));
+    new ResizeObserver(() => drawSource()).observe($('srcBox'));
+
+    setupTabs();
+    setEffect('none');
+    startWith(demoImage(), 'demo');
+    setupShelf();   // after the demo, so ?shelf=<id> replaces it
+
+    // hooks for tests
+    window.MeltMixPix = { version: VERSION, state: S, renderFull, applyEffect, setEffect, setShape, loadFile, setView, goHistory };
+}
+
+init();
